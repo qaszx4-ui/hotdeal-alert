@@ -13,7 +13,10 @@
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
   "(KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36";
 const SEEN_MAX = 400;              // 사이트별로 기억할 최근 글 번호 수
-const BLOCK_BACKOFF_MS = 3600_000; // 접속 실패 시 1시간 쉼
+const BLOCK_BACKOFF_MS = 3600_000; // 2번 연속 실패하면 1시간 쉼
+const FAIL_NOTIFY_AFTER = 2;       // 연속 실패가 이만큼 쌓여야 경고 1번 보냄 (잠깐 끊긴 건 조용히 넘김)
+const RETRY_DELAY_MS = 5_000;      // 한 번 실행 안에서 실패하면 5초 뒤 1번 더 시도
+const ERROR_LOG_MAX = 20;          // KV "seen"에 남길 최근 오류 수
 const MANUAL_MIN_GAP_MS = 60_000;  // /check, /run 연타 방지
 const JIRUM_MAX_PAGES = 5;         // 채널 한 페이지 20개, 몰릴 때 이전 글까지 거슬러 봄
 const IMPORT_URL = "https://raw.githubusercontent.com/qaszx4-ui/hotdeal-alert/main/state.json";
@@ -83,8 +86,14 @@ async function loadConfig(env) {
 
 async function loadSeen(env) {
   const seen = (await env.STATE.get("seen", "json")) || { lastRun: 0 };
+  for (const key of Object.keys(seen)) {
+    if (key !== "lastRun" && !SITES[key]) delete seen[key]; // 예전 뽐뿌 기록 등 지금 안 쓰는 사이트 정리
+  }
   for (const name of Object.keys(SITES)) {
-    seen[name] ||= { seen: [], blocked: false, blocked_until: 0 };
+    const ss = (seen[name] ||= { seen: [], blocked: false, blocked_until: 0 });
+    ss.fails ??= 0;
+    ss.notified ??= !!ss.blocked; // 예전 형식: blocked였으면 경고를 이미 보낸 것
+    ss.errors ??= [];
   }
   return seen;
 }
@@ -98,8 +107,22 @@ async function tg(env, method, params) {
   return res.json();
 }
 
-function send(env, chatId, text) {
-  return tg(env, "sendMessage", { chat_id: chatId, text, disable_web_page_preview: "true" });
+async function send(env, chatId, text) {
+  // 전송 실패로 정기 확인 전체가 멈추지 않게 오류는 삼키고 기록만 남김
+  try {
+    const res = await tg(env, "sendMessage", { chat_id: chatId, text, disable_web_page_preview: "true" });
+    if (!res.ok) console.log("sendMessage 실패", JSON.stringify(res).slice(0, 200));
+    return res;
+  } catch (e) {
+    console.log("sendMessage 오류", e.message);
+    return { ok: false };
+  }
+}
+
+function logError(ss, msg) {
+  const kst = new Date(Date.now() + 9 * 3600_000).toISOString().slice(0, 16).replace("T", " ");
+  ss.errors.push([kst, String(msg).slice(0, 200)]);
+  ss.errors = ss.errors.slice(-ERROR_LOG_MAX);
 }
 
 async function keySecret(env, prefix) {
@@ -255,19 +278,32 @@ async function runCheck(env, manual) {
     const seenSet = new Set(ss.seen);
     let items;
     try {
-      items = await getter(seenSet);
+      try {
+        items = await getter(seenSet);
+      } catch (first) {
+        await new Promise((r) => setTimeout(r, RETRY_DELAY_MS));
+        items = await getter(seenSet);
+      }
     } catch (e) {
-      log.push(`${label}: 접속 실패 ${e.message}`);
-      if (!ss.blocked) await send(env, cfg.chat_id, `⚠️ ${label} 접속 실패: ${e.message}\n1시간 쉬고 다시 시도함`);
-      ss.blocked = true;
+      ss.fails += 1;
       ss.last_error = e.message;
-      ss.blocked_until = now + BLOCK_BACKOFF_MS;
+      logError(ss, e.message);
+      log.push(`${label}: 접속 실패 ${e.message} (연속 ${ss.fails}번)`);
+      if (ss.fails >= FAIL_NOTIFY_AFTER) {
+        if (!ss.notified) {
+          await send(env, cfg.chat_id, `⚠️ ${label} 접속이 ${ss.fails}번 연속 실패: ${e.message}\n복구되면 다시 알려줌`);
+          ss.notified = true;
+        }
+        ss.blocked = true;
+        ss.blocked_until = now + BLOCK_BACKOFF_MS;
+      }
       continue;
     }
-    if (ss.blocked) {
-      await send(env, cfg.chat_id, `✅ ${label} 접속 복구됨`);
-      ss.blocked = false;
-    }
+    if (ss.notified) await send(env, cfg.chat_id, `✅ ${label} 접속 복구됨`);
+    ss.fails = 0;
+    ss.notified = false;
+    ss.blocked = false;
+    ss.blocked_until = 0;
     const firstRun = seenSet.size === 0;
     const fresh = items.filter((it) => !seenSet.has(it.id)).sort((a, b) => a.id - b.id);
     ss.seen = [...new Set([...ss.seen, ...items.map((it) => it.id)])].sort((a, b) => a - b).slice(-SEEN_MAX);
