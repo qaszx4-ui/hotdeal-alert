@@ -24,6 +24,9 @@ STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "state.jso
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36")
 BLOCK_BACKOFF_SEC = 3600  # 접속 실패 시 1시간 쉼
+FAIL_NOTIFY_AFTER = 2  # 연속 실패가 이 횟수가 되면 그때 한 번만 텔레그램으로 알림 (한 번 실패는 대개 일시적)
+FETCH_TRIES = 2  # 한 실행 안에서 재시도 횟수
+ERROR_LOG_MAX = 20  # state.json에 남길 최근 오류 수 (공개 저장소라 로그 대신 여기서 확인)
 SEEN_MAX = 400  # 기억할 최근 글 번호 수
 WORKER_KW_URL = "https://hotdeal-alert.qaszx4.workers.dev/kw"
 LABEL = "뽐뿌"
@@ -33,14 +36,19 @@ TOKEN = os.environ.get("TELEGRAM_TOKEN", "")
 
 # ---------- 상태 ----------
 def load_state():
-    st = {"keywords": [], "chat_id": "", "ppomppu": {"seen": [], "blocked": False, "blocked_until": 0}}
+    st = {"keywords": [], "chat_id": "",
+          "ppomppu": {"seen": [], "blocked": False, "blocked_until": 0,
+                      "fails": 0, "notified": False, "errors": []}}
     if os.path.exists(STATE_FILE):
         with open(STATE_FILE, encoding="utf-8") as f:
             old = json.load(f)
         st["keywords"] = old.get("keywords", [])
         st["chat_id"] = str(old.get("chat_id", ""))
         # 이전 형식(sites.ppomppu) 정리
-        st["ppomppu"].update(old.get("ppomppu") or old.get("sites", {}).get("ppomppu", {}))
+        prev = old.get("ppomppu") or old.get("sites", {}).get("ppomppu", {})
+        st["ppomppu"].update(prev)
+        if "notified" not in prev:  # 예전 버전은 실패하자마자 알림을 보냈음
+            st["ppomppu"]["notified"] = bool(prev.get("blocked"))
     return st
 
 
@@ -71,8 +79,19 @@ def send(st, text):
     url = f"https://api.telegram.org/bot{TOKEN}/sendMessage"
     data = urllib.parse.urlencode({"chat_id": st["chat_id"], "text": text,
                                    "disable_web_page_preview": "true"}).encode()
-    with urllib.request.urlopen(url, data=data, timeout=20) as r:
-        return json.load(r)
+    try:
+        with urllib.request.urlopen(url, data=data, timeout=20) as r:
+            return json.load(r)
+    except Exception as e:  # 텔레그램 전송 실패로 실행 전체가 실패하지 않게
+        print("텔레그램 전송 실패:", e)
+        log_error(st, f"텔레그램 전송 실패: {e}")
+        return None
+
+
+def log_error(st, msg):
+    errs = st["ppomppu"].setdefault("errors", [])
+    errs.append([time.strftime("%Y-%m-%d %H:%M", time.gmtime(time.time() + 9 * 3600)), str(msg)[:200]])
+    del errs[:-ERROR_LOG_MAX]
 
 
 # ---------- 뽐뿌게시판 (공식 RSS) ----------
@@ -112,10 +131,19 @@ def parse_ppomppu(xml_text):
 
 
 def get_ppomppu():
-    items = parse_ppomppu(fetch(PPOM_RSS, referer="https://www.ppomppu.co.kr/"))
-    if not items:
-        raise RuntimeError("RSS를 못 읽음 (차단 또는 형식 변경 의심)")
-    return items
+    last = None
+    for i in range(FETCH_TRIES):
+        if i:
+            time.sleep(15)
+        try:
+            items = parse_ppomppu(fetch(PPOM_RSS, referer="https://www.ppomppu.co.kr/"))
+            if items:
+                return items
+            last = RuntimeError("RSS를 못 읽음 (차단 또는 형식 변경 의심)")
+        except Exception as e:  # HTTP 오류·시간 초과·XML 깨짐 등
+            last = e
+        print(f"{LABEL}: {i + 1}번째 시도 실패: {last}")
+    raise last
 
 
 # ---------- 매칭·알림 ----------
@@ -138,15 +166,20 @@ def check(st):
         items = get_ppomppu()
     except Exception as e:  # HTTP 오류(403/429 등) 포함
         print(f"{LABEL}: 접속 실패 {e}")
-        if not ss["blocked"]:
-            send(st, f"⚠️ {LABEL} 접속 실패: {e}\n1시간 쉬고 다시 시도함")
+        log_error(st, f"{LABEL} 접속 실패: {e}")
+        ss["fails"] = ss.get("fails", 0) + 1
+        if ss["fails"] >= FAIL_NOTIFY_AFTER and not ss.get("notified"):
+            send(st, f"⚠️ {LABEL} 접속이 {ss['fails']}번 연속 실패: {e}\n복구되면 다시 알려줌")
+            ss["notified"] = True
         ss["blocked"] = True
         ss["blocked_until"] = time.time() + BLOCK_BACKOFF_SEC
         return
 
-    if ss["blocked"]:
+    if ss.get("notified"):
         send(st, f"✅ {LABEL} 접속 복구됨")
-        ss["blocked"] = False
+    ss["blocked"] = False
+    ss["fails"] = 0
+    ss["notified"] = False
 
     first_run = not seen
     new = sorted((it for it in items if it["id"] not in seen), key=lambda x: x["id"])
