@@ -415,6 +415,14 @@
       757680
     ],
     "blocked": true,
-    "blocked_until": 1797749017.6416323
+    "blocked_until": 1797768868.8848476,
+    "fails": 1,
+    "notified": true,
+    "errors": [
+      [
+        "2026-12-20 20:14",
+        "뽐뿌 접속 실패: no element found: line 1, column 0"
+      ]
+    ]
   }
 }
