@@ -414,9 +414,9 @@
       759209,
       759210
     ],
-    "blocked": false,
-    "blocked_until": 1798326862.4522307,
-    "fails": 0,
+    "blocked": true,
+    "blocked_until": 1798430301.248843,
+    "fails": 1,
     "notified": false,
     "errors": [
       [
@@ -453,6 +453,10 @@
       ],
       [
         "2026-12-27 07:14",
+        "뽐뿌 접속 실패: no element found: line 1, column 0"
+      ],
+      [
+        "2026-12-28 11:58",
         "뽐뿌 접속 실패: no element found: line 1, column 0"
       ]
     ]
